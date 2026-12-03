@@ -1,11 +1,13 @@
 package tenancy
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"go.laravel.com/db"
 	"go.laravel.com/web"
@@ -70,7 +72,7 @@ func TestTargetRejectsTemplatesItCantCopy(t *testing.T) {
 }
 
 func TestDatabaseForReplacesTheTemplate(t *testing.T) {
-	tenancy := &Tenancy{cfg: Config{TemplateURL: "sqlite::memory:", Prefix: "tenant", DatabaseFor: func(tenant *Tenant) (db.Config, error) {
+	tenancy := &Tenancy{cfg: Config{TemplateURL: "sqlite::memory:", Prefix: "tenant", IdleTimeout: time.Minute, DatabaseFor: func(tenant *Tenant) (db.Config, error) {
 		return db.Config{URL: "Postgres://shard-2/" + tenant.ID}, nil
 	}}}
 
@@ -78,12 +80,64 @@ func TestDatabaseForReplacesTheTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if target.cfg.URL != "Postgres://shard-2/acme" || target.scheme != "postgres" || target.name != "tenantacme" {
+	// The URL names the database that Create creates and Delete drops.
+	if target.cfg.URL != "Postgres://shard-2/acme" || target.scheme != "postgres" || target.name != "acme" ||
+		target.cfg.Name != "tenant:acme" || target.cfg.IdleTimeout != time.Minute {
 		t.Fatalf("target = %+v", target)
 	}
 
 	if _, err := tenancy.target(&Tenant{ID: "../x"}); err == nil {
 		t.Fatal("DatabaseFor skipped the name check")
+	}
+}
+
+func TestDatabaseForTargets(t *testing.T) {
+	init := []string{"set statement_timeout to 5000"}
+	for name, tc := range map[string]struct {
+		mode string
+		cfg  db.Config
+		want target
+		err  string
+	}{
+		"server without a database": {mode: Separate, cfg: db.Config{URL: "mysql://root@shard"}, want: target{scheme: "mysql", name: "tenantacme"}},
+		"schema":                    {mode: Schema, cfg: db.Config{URL: "postgres://shard/app", Init: init}, want: target{scheme: "postgres", name: "tenantacme"}},
+		"schema on mysql":           {mode: Schema, cfg: db.Config{URL: "mysql://shard/app"}, err: "need PostgreSQL"},
+		"sqlite file":               {mode: Separate, cfg: db.Config{URL: "sqlite:tenants/acme.sqlite?_fk=1"}, want: target{scheme: "sqlite", name: "tenantacme", file: "/app/tenants/acme.sqlite"}},
+		"sqlite absolute":           {mode: Separate, cfg: db.Config{URL: "sqlite:///data/acme.sqlite", BasePath: "/other"}, want: target{scheme: "sqlite", name: "tenantacme", file: "/data/acme.sqlite"}},
+		"sqlite in memory":          {mode: Separate, cfg: db.Config{URL: "sqlite::memory:"}, err: "in-memory"},
+		"bad url":                   {mode: Separate, cfg: db.Config{URL: "postgres://db:port/app"}, err: "isn't valid"},
+		"bad name":                  {mode: Separate, cfg: db.Config{URL: "postgres://shard/a;b"}, err: "can't name a database"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tenancy := &Tenancy{root: "/app", cfg: Config{Database: tc.mode, Prefix: "tenant", DatabaseFor: func(*Tenant) (db.Config, error) {
+				return tc.cfg, nil
+			}}}
+
+			got, err := tenancy.target(&Tenant{ID: "acme"})
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Fatalf("err = %v, want one with %q", err, tc.err)
+				}
+
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.scheme != tc.want.scheme || got.name != tc.want.name || got.file != tc.want.file {
+				t.Fatalf("target = %+v", got)
+			}
+			if tc.mode == Schema {
+				if !slices.Equal(got.cfg.Init, []string{init[0], `set search_path to "tenantacme"`}) || len(init) != 1 {
+					t.Fatalf("Init = %q, the configuration's = %q", got.cfg.Init, init)
+				}
+			}
+		})
+	}
+
+	failing := &Tenancy{cfg: Config{DatabaseFor: func(*Tenant) (db.Config, error) { return db.Config{}, errors.New("no shard") }}}
+	if _, err := failing.target(&Tenant{ID: "acme"}); err == nil || err.Error() != "no shard" {
+		t.Fatalf("err = %v", err)
 	}
 }
 

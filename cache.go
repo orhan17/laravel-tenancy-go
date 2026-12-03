@@ -25,10 +25,11 @@ func (s tenantStore) store(ctx context.Context) cache.Store {
 	return cache.Named(ctx, s.base).Store()
 }
 
-// key puts the prefix of ctx's tenant, if any, in front of key.
+// key puts the prefix of ctx's tenant, if any, in front of key. Tenant IDs
+// can't hold a colon, so two tenants' prefixes never run into each other.
 func (s tenantStore) key(ctx context.Context, key string) string {
 	if tenant := Current(ctx); tenant != nil {
-		return "tenant_" + tenant.ID + "_" + key
+		return "tenant:" + tenant.ID + ":" + key
 	}
 
 	return key

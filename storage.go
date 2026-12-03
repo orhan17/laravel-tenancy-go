@@ -9,8 +9,9 @@ import (
 )
 
 // Storage returns the disk of the tenant that ctx runs for: a directory of
-// its own under StorageRoot, such as storage/app/tenants/tenant42. Without a
-// tenant, it fails with ErrNoTenant.
+// its own under StorageRoot, named by its ID between Prefix and Suffix,
+// such as storage/app/tenants/tenant42. Without a tenant, it fails with
+// ErrNoTenant.
 //
 //	disk, err := tenancy.Storage(r)
 //	err = disk.Put(r, "invoices/7.pdf", pdf)
@@ -21,10 +22,9 @@ func Storage(ctx context.Context) (*storage.Disk, error) {
 	}
 
 	t := from(ctx)
-	name, err := t.databaseName(tenant)
-	if err != nil {
+	if err := checkID(tenant.ID); err != nil {
 		return nil, err
 	}
 
-	return storage.From(ctx).Build(config.LocalDisk{Root: filepath.Join(t.cfg.StorageRoot, name)})
+	return storage.From(ctx).Build(config.LocalDisk{Root: filepath.Join(t.cfg.StorageRoot, t.cfg.Prefix+tenant.ID+t.cfg.Suffix)})
 }

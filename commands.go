@@ -5,17 +5,36 @@ import (
 	"flag"
 	"strings"
 
+	"go.laravel.com/config"
 	"go.laravel.com/console"
 )
 
 // tenantsFlag adds --tenants, the IDs of the tenants a command works on,
-// separated by commas.
+// separated by commas, and --force, which skips the question in production.
 type tenantsFlag struct {
-	ids string
+	ids   string
+	force bool
 }
 
 func (f *tenantsFlag) define(flags *flag.FlagSet) {
 	flags.StringVar(&f.ids, "tenants", "", "The IDs of the tenants, separated by commas; every tenant when empty")
+	flags.BoolVar(&f.force, "force", false, "Run in production without asking")
+}
+
+// confirm asks before a command changes the tenants' databases in
+// production, unless it was given --force, as Laravel's migrate does.
+func (f *tenantsFlag) confirm(ctx context.Context, c *console.Console) (bool, error) {
+	if f.force || config.From(ctx).App.Env != config.Production {
+		return true, nil
+	}
+
+	c.Warn("The application is in production.")
+	confirmed, err := c.Confirm(ctx, "Are you sure you want to run this command on the tenants' databases?", false)
+	if err != nil || !confirmed {
+		return false, err
+	}
+
+	return true, nil
 }
 
 // tenants returns the tenants that --tenants names, or every tenant.
@@ -90,6 +109,9 @@ func (m *migrateCommand) Description() string {
 func (m *migrateCommand) Flags(flags *flag.FlagSet) { m.define(flags) }
 
 func (m *migrateCommand) Run(ctx context.Context, c *console.Console) error {
+	if ok, err := m.confirm(ctx, c); !ok {
+		return err
+	}
 	tenants, err := m.tenants(ctx)
 	if err != nil {
 		return err
@@ -122,6 +144,9 @@ func (*seedCommand) Description() string { return "Run the tenant seeders on the
 func (s *seedCommand) Flags(flags *flag.FlagSet) { s.define(flags) }
 
 func (s *seedCommand) Run(ctx context.Context, c *console.Console) error {
+	if ok, err := s.confirm(ctx, c); !ok {
+		return err
+	}
 	tenants, err := s.tenants(ctx)
 	if err != nil {
 		return err

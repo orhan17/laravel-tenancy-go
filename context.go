@@ -100,9 +100,13 @@ func RunForEach(ctx context.Context, tenants []Tenant, fn func(ctx context.Conte
 		}
 	}
 
+	t := from(ctx)
 	for i := range tenants {
 		tenant := &tenants[i]
-		if err := Run(ctx, tenant, func(ctx context.Context) error { return fn(ctx, tenant) }); err != nil {
+		err := Run(ctx, tenant, func(ctx context.Context) error { return fn(ctx, tenant) })
+		// Many tenants in a row would hold the server's connections.
+		t.release(tenant)
+		if err != nil {
 			return err
 		}
 	}

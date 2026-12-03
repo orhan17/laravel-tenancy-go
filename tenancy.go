@@ -67,6 +67,12 @@ type Config struct {
 	// MaxConnections limits each tenant database's connection pool. It
 	// defaults to 5.
 	MaxConnections int
+	// MaxIdleConnections is how many unused connections each tenant's pool
+	// keeps open, and IdleTimeout how long it keeps them. Every tenant a
+	// process served has a pool, so they default to 1 and a minute, which
+	// keeps many tenants within the database server's connections.
+	MaxIdleConnections int
+	IdleTimeout        time.Duration
 
 	// Migrations are the tenant databases' migrations, which
 	// tenants:migrate and new tenants run. The application's own
@@ -98,6 +104,12 @@ type Config struct {
 	// database on each request. Zero, the default, turns it off.
 	// TENANCY_RESOLVER_CACHE_TTL sets it in seconds.
 	CacheResolvers time.Duration
+
+	// ReservedSubdomains are subdomains of the central domains that no
+	// tenant may take, such as admin for the central application's own
+	// pages: www by default. TENANCY_RESERVED_SUBDOMAINS sets them,
+	// separated by commas.
+	ReservedSubdomains []string
 }
 
 // Tenancy is the package. Install it with laravel.Options.Packages.
@@ -107,7 +119,7 @@ type Tenancy struct {
 	root      string
 
 	mu    sync.Mutex
-	pools map[string]*db.DB
+	pools map[string]pool
 }
 
 // New returns the package. Each configure function changes the settings that
@@ -121,17 +133,20 @@ func New(configure ...func(cfg *Config)) *Tenancy {
 func (t *Tenancy) Register(app *laravel.Registrar) error {
 	env := app.Env()
 	cfg := Config{
-		CentralDomains:  split(env.String("TENANCY_CENTRAL_DOMAINS", host(env.String("APP_URL", "")))),
-		Database:        strings.ToLower(env.String("TENANCY_DATABASE", Separate)),
-		Prefix:          env.String("TENANCY_DB_PREFIX", "tenant"),
-		Suffix:          env.String("TENANCY_DB_SUFFIX", ""),
-		TemplateURL:     env.String("TENANCY_TEMPLATE_URL", env.String("DATABASE_URL", "")),
-		MaxConnections:  5,
-		CreateDatabase:  true,
-		MigrateOnCreate: true,
-		CacheStore:      strings.ToLower(env.String("TENANCY_CACHE_STORE", env.String("CACHE_STORE", "memory"))),
-		StorageRoot:     env.String("TENANCY_STORAGE_ROOT", "storage/app/tenants"),
-		CacheResolvers:  time.Duration(env.Int("TENANCY_RESOLVER_CACHE_TTL", 0)) * time.Second,
+		CentralDomains:     split(env.String("TENANCY_CENTRAL_DOMAINS", host(env.String("APP_URL", "")))),
+		Database:           strings.ToLower(env.String("TENANCY_DATABASE", Separate)),
+		Prefix:             env.String("TENANCY_DB_PREFIX", "tenant"),
+		Suffix:             env.String("TENANCY_DB_SUFFIX", ""),
+		TemplateURL:        env.String("TENANCY_TEMPLATE_URL", env.String("DATABASE_URL", "")),
+		MaxConnections:     5,
+		MaxIdleConnections: 1,
+		IdleTimeout:        time.Minute,
+		CreateDatabase:     true,
+		MigrateOnCreate:    true,
+		CacheStore:         strings.ToLower(env.String("TENANCY_CACHE_STORE", env.String("CACHE_STORE", "memory"))),
+		StorageRoot:        env.String("TENANCY_STORAGE_ROOT", "storage/app/tenants"),
+		CacheResolvers:     time.Duration(env.Int("TENANCY_RESOLVER_CACHE_TTL", 0)) * time.Second,
+		ReservedSubdomains: split(env.String("TENANCY_RESERVED_SUBDOMAINS", "www")),
 	}
 	for _, configure := range t.configure {
 		configure(&cfg)
@@ -154,13 +169,19 @@ func (t *Tenancy) Register(app *laravel.Registrar) error {
 	if cfg.CacheStore == TenantStore {
 		return errors.New("tenancy: the tenant cache store needs another store to keep values in: set TENANCY_CACHE_STORE")
 	}
+	if cfg.MaxIdleConnections < 0 {
+		cfg.MaxIdleConnections = 0
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = time.Minute
+	}
 	if cfg.MaxConnections <= 0 {
 		cfg.MaxConnections = 5
 	}
 
 	t.cfg = cfg
 	t.root = app.Config().App.BasePath
-	t.pools = map[string]*db.DB{}
+	t.pools = map[string]pool{}
 
 	app.Migrations(migrations.All...)
 	app.CacheStore(TenantStore, tenantStore{base: cfg.CacheStore})

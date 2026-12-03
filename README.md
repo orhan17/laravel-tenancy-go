@@ -7,7 +7,7 @@ A port of [stancl/tenancy](https://github.com/archtechx/tenancy) to [Laravel Go]
 - Middleware that identifies the tenant by domain, subdomain, path, header, query string or cookie, and keeps tenant routes and central routes apart
 - Tenancy lives in the request's context: queries and models run on the tenant's database, its cache keys get the tenant's prefix, and its log lines and queued jobs carry its ID
 - A disk for each tenant's files, and jobs that run for the tenant that dispatched them
-- Single-database tenancy with a `tenant_id` column, a query scope that hides other tenants' rows, and a hook that fills the column
+- Single-database tenancy with a `tenant_id` column, a query scope that leaves out other tenants' rows, and hooks that fill the column and refuse writes to other tenants' rows
 - `tenants:list`, `tenants:migrate`, `tenants:migrate-fresh` and `tenants:seed` commands, events for each step, and an optional resolver cache
 - A failed `Create` undoes what it did, and never takes over or drops a database that already existed
 
@@ -49,6 +49,8 @@ tenant.Set("plan", "pro")
 err := tenancy.Create(ctx, tenant, "acme.com", "acme") // a domain and a subdomain
 ```
 
+A tenant's ID names its files and cache keys, so it's up to 63 letters, digits, `-` and `_`, and no two IDs differ only in case. A tenant can't take a central domain or a reserved subdomain (`TENANCY_RESERVED_SUBDOMAINS`, `www` by default), and a domain another tenant has fails with a `*DomainTakenError`.
+
 `Create` stores the tenant and its domains, then creates its database (`tenantacme` by default), runs the tenant migrations on it and, with `SeedOnCreate`, the tenant seeders. If a step fails, it deletes what it created and returns the error. A tenant whose database already exists fails with `ErrDatabaseExists` and leaves that database alone.
 
 Other attributes live in the tenant's JSON `data` column, as in the PHP package, through `Get`, `Set` and `Save`. A `tenancy_db_name` attribute names the tenant's database instead of the prefix, ID and suffix. Names may only hold letters, digits, `-` and `_`, since they end up in file paths and SQL.
@@ -84,9 +86,17 @@ API: func(route *routing.Router, _ *config.Config) {
 | `ByPath()` | the route's `{tenant}` parameter, such as `/{tenant}/dashboard` |
 | `ByRequestData()` | the `X-Tenant` header, then the `tenant` query parameter, then the `tenant` cookie |
 
-A request whose tenant isn't found gets a 404. `.Universal()`, such as `tenancy.ByDomain().Universal()`, lets requests for the central domains through in the central context, so one route serves both. `PreventCentralAccess` answers 404 on the central domains, and `CentralOnly` answers 404 everywhere else.
+A request whose tenant isn't found gets a 404. `.Universal()` lets central requests through in the central context, so one route serves both: for domain and subdomain identification, requests for the central domains, and for path and request data identification, which run on the central domains, requests that name no tenant. `PreventCentralAccess` answers 404 on the central domains, and `CentralOnly` answers 404 everywhere else.
 
 The central domains come from `TENANCY_CENTRAL_DOMAINS`, separated by commas, and default to `APP_URL`'s host.
+
+### Sessions
+
+A session stores the logged-in user's ID, and in another tenant's database that ID names another user. When tenants share a session cookie, as with path or request data identification, or subdomains with a cookie for the parent domain, add `ScopeSessions` after the identification middleware. A session then answers 403 to any tenant but the one that started it:
+
+```go
+route.Middleware(tenancy.ByPath(), tenancy.ScopeSessions{}).Get("/{tenant}/dashboard", dashboard)
+```
 
 ## The tenant's context
 
@@ -97,7 +107,7 @@ func Posts(r *web.Request) *web.Response {
 	tenant := tenancy.Current(r) // nil in the central context
 
 	posts, err := model.Query[models.Post]().Get(r) // the tenant's database
-	cache.Put(r, "views", 1, time.Hour)            // the key tenant_acme_views
+	cache.Put(r, "views", 1, time.Hour)            // the key tenant:acme:views
 	slog.InfoContext(r, "listed posts")            // tenant=acme in the log line
 	queue.Dispatch(r, jobs.SendReport{})           // runs for acme with tenancy.Job
 	// ...
@@ -123,7 +133,7 @@ Don't initialize tenancy inside a transaction on the central database: the tenan
 
 Each `Bootstrapper` makes one part of the application tenant-aware: `Bootstrap` returns a context for the tenant, and `Revert` takes the change back.
 
-- `DatabaseBootstrapper` binds the context to the tenant's database. Each tenant gets its own connection pool of `MaxConnections` (5 by default), opened the first time it's needed.
+- `DatabaseBootstrapper` binds the context to the tenant's database. Each tenant gets its own connection pool of up to `MaxConnections` (5 by default), opened the first time it's needed. Since a process keeps a pool for every tenant it served, a pool keeps only `MaxIdleConnections` (1) unused connections for `IdleTimeout` (a minute), and the commands, `Create` and `RunForEach` close them after each tenant, so many tenants stay within the database server's connections.
 - `ContextBootstrapper` adds the tenant's ID to log lines and to the jobs the context dispatches.
 
 Setting `cfg.Bootstrappers` replaces both, so list them when you add your own:
@@ -135,7 +145,7 @@ cfg.Bootstrappers = []tenancy.Bootstrapper{tenancy.DatabaseBootstrapper{}, tenan
 ### Storage
 
 ```go
-disk, err := tenancy.Storage(r) // storage/app/tenants/tenantacme
+disk, err := tenancy.Storage(r) // storage/app/tenants/tenantacme, by the tenant's ID
 err = disk.Put(r, "invoices/7.pdf", pdf)
 ```
 
@@ -153,9 +163,24 @@ func (SendReport) Middleware() []queue.Middleware {
 
 The worker runs the job for the tenant it was dispatched for, and deletes jobs of tenants that were deleted since. Jobs dispatched in the central context run centrally.
 
+> **Keep IDs in tenant jobs, not models.** A Laravel Go worker reads a job's `queue:"model"` fields again before the job's middleware runs, so it reads them from the central database, before `tenancy.Job` initializes the tenant. In `separate` and `schema` modes, such a job would see the central row with the same ID, another tenant's data, or fail. Store the ID and read the model in `Handle`, where the tenant's database is in place:
+>
+> ```go
+> type SendReport struct {
+> 	ReportID int64
+> }
+>
+> func (j SendReport) Handle(ctx context.Context) error {
+> 	report, err := model.Find[models.Report](ctx, j.ReportID) // the tenant's report
+> 	// ...
+> }
+> ```
+>
+> Queued notifications that reload their notifiable have the same limit. In `shared` mode, models live in the central database, so model fields work.
+
 ### Cache
 
-With `CACHE_STORE=tenant`, keys and locks get a `tenant_<id>_` prefix in a tenant's context, and none in the central one. Flushing the cache in a tenant's context fails with `ErrFlushTenantCache`, since the tenants share one store: forget the tenant's keys instead.
+With `CACHE_STORE=tenant`, keys and locks get a `tenant:<id>:` prefix in a tenant's context, and none in the central one. Flushing the cache in a tenant's context fails with `ErrFlushTenantCache`, since the tenants share one store: forget the tenant's keys instead.
 
 ## Schemas and single-database tenancy
 
@@ -167,7 +192,17 @@ With `CACHE_STORE=tenant`, keys and locks get a `tenant_<id>_` prefix in a tenan
 | `schema` | a schema of its own in the central PostgreSQL database, through `search_path` |
 | `shared` | the central database, in rows with a `tenant_id` column |
 
-Tenant databases copy `DATABASE_URL`, or `TENANCY_TEMPLATE_URL`, with their own database name. `cfg.DatabaseFor` returns a tenant's database configuration yourself, such as one on another server.
+Tenant databases copy `DATABASE_URL`, or `TENANCY_TEMPLATE_URL`, with their own database name. `cfg.DatabaseFor` returns a tenant's database configuration yourself, such as one on another server:
+
+```go
+cfg.DatabaseFor = func(tenant *tenancy.Tenant) (db.Config, error) {
+	return db.Config{URL: "postgres://app@shard-2/customer_" + tenant.ID}, nil
+}
+```
+
+Its URL names the database that `Create` creates and `Delete` drops, `customer_acme` here. When it points at databases that exist, set `CreateDatabase` to `false`. In `schema` mode, the schema still comes from the tenant's ID, and every connection sets its `search_path`.
+
+`Delete` drops a PostgreSQL database `with (force)`, which closes other processes' connections to it, such as a queue worker's, and needs PostgreSQL 13 or later.
 
 In `shared` mode, give the models a `TenantID` column, fill it with a `Creating` hook and query with the scope:
 
@@ -180,7 +215,16 @@ posts, err := tenancy.Query[models.Post](r).Get(r)
 posts, err = model.Query[models.Post]().Scope(tenancy.Scope[models.Post](r)).WhereEq("published", true).Get(r)
 ```
 
-In the central context the scope returns no rows, so a query that forgot to initialize tenancy can't read every tenant's data, and `Fill` fails with `ErrNoTenant` for a row without a tenant.
+In the central context the scope returns no rows, so a query that forgot to initialize tenancy can't read every tenant's data, and `Fill` fails with `ErrNoTenant` for a row without a tenant. In a tenant's context, `Fill` fails with an `*OtherTenantError` for a row of another tenant.
+
+`model.Find` and `model.FromRoute` don't apply the scope, so with an ID from a request they find any tenant's row. Use `tenancy.FromRoute` and `tenancy.Query[T](ctx).Find(ctx, id)` instead, and guard writes in the model's hooks:
+
+```go
+post, err := tenancy.FromRoute[models.Post](r, "post") // 404 for another tenant's post
+
+func (p *Post) Updating(ctx context.Context) error { return tenancy.Guard(ctx, p.TenantID) }
+func (p *Post) Deleting(ctx context.Context) error { return tenancy.Guard(ctx, p.TenantID) }
+```
 
 ## Commands
 
@@ -191,7 +235,7 @@ laravel tenants:migrate-fresh --tenants=acme
 laravel tenants:seed
 ```
 
-Without `--tenants`, a command works on every tenant.
+Without `--tenants`, a command works on every tenant. In production, `tenants:migrate`, `tenants:migrate-fresh` and `tenants:seed` ask first, as Laravel's `migrate` does, unless they're given `--force`.
 
 ## Events
 
@@ -209,8 +253,9 @@ Without `--tenants`, a command works on every tenant.
 | `TENANCY_CACHE_STORE` | `CACHE_STORE` | the store the `tenant` cache store keeps values in |
 | `TENANCY_STORAGE_ROOT` | `storage/app/tenants` | the directory of the tenants' files |
 | `TENANCY_RESOLVER_CACHE_TTL` | `0` (off) | seconds to cache which tenant a domain or ID belongs to |
+| `TENANCY_RESERVED_SUBDOMAINS` | `www` | subdomains no tenant may take, separated by commas |
 
-In code, `tenancy.Config` also has `Drivers`, `MaxConnections`, `Migrations`, `Seeders`, `CreateDatabase`, `MigrateOnCreate`, `SeedOnCreate`, `Bootstrappers` and `DatabaseFor`.
+In code, `tenancy.Config` also has `Drivers`, `MaxConnections`, `MaxIdleConnections`, `IdleTimeout`, `Migrations`, `Seeders`, `CreateDatabase`, `MigrateOnCreate`, `SeedOnCreate`, `Bootstrappers` and `DatabaseFor`.
 
 ## Testing
 
@@ -236,7 +281,8 @@ The package's own tests run on SQLite, and on PostgreSQL and MySQL when `TENANCY
 - Tenancy lives in a `context.Context` instead of global state. The database and cache follow the context on their own; storage goes through `tenancy.Storage`, and queued jobs need the `tenancy.Job` middleware.
 - Single-database tenancy uses an explicit scope and hook, since Laravel Go has no global scopes.
 - Not ported: resource syncing between the central and tenant databases, tenant asset routes and storage symlinks, impersonation tokens, the Redis and filesystem bootstrappers, maintenance mode for a tenant, pending tenants, PostgreSQL row-level security, `tenants:rollback` (Laravel Go migrations have no rollback) and `tenants:run`.
-- Queued notifications that reload their notifiable model do it on the central database.
+- A worker reads jobs' and queued notifications' model fields on the central database, so tenant jobs keep IDs instead (see Queued jobs).
+- Each tenant's pool stays open between requests, where PHP opens a connection per request; idle connections are kept few and short.
 - Domains are stored lowercase and validated; a subdomain is one label under a central domain.
 
 ## Contributing

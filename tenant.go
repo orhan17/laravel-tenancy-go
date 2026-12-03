@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -151,6 +152,10 @@ func AddDomain(ctx context.Context, tenant *Tenant, domain string) error {
 		return fmt.Errorf("tenancy: %q isn't a domain or a subdomain", domain)
 	}
 
+	if reserved(ctx, domain) {
+		return &DomainTakenError{Domain: domain}
+	}
+
 	taken, err := model.Query[Domain]().WhereEq("domain", domain).Exists(ctx)
 	if err != nil {
 		return err
@@ -159,7 +164,10 @@ func AddDomain(ctx context.Context, tenant *Tenant, domain string) error {
 		return &DomainTakenError{Domain: domain}
 	}
 
-	if err := model.Create(ctx, &Domain{Domain: domain, TenantID: tenant.ID}); err != nil {
+	// Another request may have taken it since.
+	if err := model.Create(ctx, &Domain{Domain: domain, TenantID: tenant.ID}); db.IsUniqueViolation(err) {
+		return &DomainTakenError{Domain: domain}
+	} else if err != nil {
 		return err
 	}
 
@@ -175,6 +183,42 @@ func RemoveDomain(ctx context.Context, domain string) error {
 	}
 
 	return forget(ctx, "domain:"+domain)
+}
+
+// reserved reports whether a domain belongs to the central application: a
+// central domain, or a reserved subdomain, alone or of a central domain.
+func reserved(ctx context.Context, domain string) bool {
+	cfg := from(ctx).cfg
+	label := domain
+	if sub, ok := subdomain(ctx, domain); ok {
+		label = sub
+	}
+
+	return isCentral(ctx, domain) || slices.Contains(cfg.ReservedSubdomains, label)
+}
+
+// checkID fails for a tenant ID that can't name a directory or a cache key:
+// IDs are letters, digits, - and _.
+func checkID(id string) error {
+	if !namePattern.MatchString(id) {
+		return fmt.Errorf("tenancy: %q can't be a tenant's ID: use up to 63 letters, digits, - and _", id)
+	}
+
+	return nil
+}
+
+// uniqueIgnoringCase fails when another tenant's ID differs from id only in
+// case, since their directories would be one on macOS and Windows.
+func uniqueIgnoringCase(ctx context.Context, id string) error {
+	other, err := model.Query[Tenant]().WhereRaw("lower(id) = ? and id <> ?", strings.ToLower(id), id).First(ctx)
+	if db.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	return fmt.Errorf("tenancy: the tenant %q exists, and IDs that differ only in case would share files", other.ID)
 }
 
 var domainPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$`)
@@ -201,8 +245,15 @@ func Create(ctx context.Context, tenant *Tenant, domains ...string) error {
 		if err := model.Create(ctx, tenant); err != nil {
 			return err
 		}
-		// The ID is known now. A name that can't be a database's fails
-		// before anything is stored, since Delete couldn't undo it.
+		// The ID is known now. An ID or a name that can't be a
+		// database's fails before anything is stored, since Delete
+		// couldn't undo it.
+		if err := checkID(tenant.ID); err != nil {
+			return err
+		}
+		if err := uniqueIgnoringCase(ctx, tenant.ID); err != nil {
+			return err
+		}
 		if t.cfg.Database != Shared {
 			if _, err := t.databaseName(tenant); err != nil {
 				return err

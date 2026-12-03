@@ -1,7 +1,9 @@
 package tenancy
 
 import (
+	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -9,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"go.laravel.com/db"
@@ -55,15 +58,15 @@ func (t *Tenancy) target(tenant *Tenant) (target, error) {
 		Name:           "tenant:" + tenant.ID,
 		BasePath:       t.root,
 		MaxConnections: t.cfg.MaxConnections,
+		IdleTimeout:    t.cfg.IdleTimeout,
 	}
 	if t.cfg.DatabaseFor != nil {
 		custom, err := t.cfg.DatabaseFor(tenant)
 		if err != nil {
 			return target{}, err
 		}
-		scheme, _, _ := strings.Cut(custom.URL, ":")
 
-		return target{cfg: custom, scheme: strings.ToLower(scheme), name: name}, nil
+		return t.customTarget(custom, cfg, name)
 	}
 
 	template := t.cfg.TemplateURL
@@ -115,6 +118,52 @@ func (t *Tenancy) target(tenant *Tenant) (target, error) {
 	return target{}, fmt.Errorf("tenancy: tenant databases can be SQLite, MySQL, MariaDB or PostgreSQL ones, not %s ones", scheme)
 }
 
+// customTarget is the target of a configuration that DatabaseFor returned.
+// Its URL names the tenant's database, which Create creates and Delete
+// drops, while a schema still comes from the tenant's ID, and every query
+// runs in it.
+func (t *Tenancy) customTarget(custom, defaults db.Config, name string) (target, error) {
+	custom.Name = cmp.Or(custom.Name, defaults.Name)
+	custom.BasePath = cmp.Or(custom.BasePath, defaults.BasePath)
+	custom.IdleTimeout = cmp.Or(custom.IdleTimeout, defaults.IdleTimeout)
+	scheme, rest, _ := strings.Cut(custom.URL, ":")
+	scheme = strings.ToLower(scheme)
+
+	switch {
+	case t.cfg.Database == Schema:
+		if scheme != "postgres" && scheme != "postgresql" {
+			return target{}, fmt.Errorf("tenancy: schemas need PostgreSQL, but DatabaseFor returned a %s database", scheme)
+		}
+		custom.Init = append(slices.Clone(custom.Init), "set search_path to "+quote(scheme, name))
+
+		return target{cfg: custom, scheme: scheme, name: name}, nil
+
+	case scheme == "sqlite":
+		path, _, _ := strings.Cut(strings.TrimPrefix(rest, "//"), "?")
+		if path == ":memory:" || path == "" {
+			return target{}, errors.New("tenancy: DatabaseFor returned an in-memory SQLite database, which every connection sees empty")
+		}
+		if !filepath.IsAbs(path) && custom.BasePath != "" {
+			path = filepath.Join(custom.BasePath, path)
+		}
+
+		return target{cfg: custom, scheme: scheme, name: name, file: path}, nil
+	}
+
+	u, err := url.Parse(custom.URL)
+	if err != nil {
+		return target{}, fmt.Errorf("tenancy: DatabaseFor returned a URL that isn't valid: %w", errors.Unwrap(err))
+	}
+	if own := strings.TrimPrefix(u.Path, "/"); own != "" {
+		if !namePattern.MatchString(own) {
+			return target{}, fmt.Errorf("tenancy: %q can't name a database: use letters, digits, - and _", own)
+		}
+		name = own
+	}
+
+	return target{cfg: custom, scheme: scheme, name: name}, nil
+}
+
 // quote quotes a name that namePattern allowed as an SQL identifier.
 func quote(scheme, name string) string {
 	if scheme == "mysql" || scheme == "mariadb" {
@@ -124,18 +173,28 @@ func quote(scheme, name string) string {
 	return `"` + name + `"`
 }
 
-// connection returns the tenant's database, opening it the first time.
+// pool is a tenant's open database, and the configuration it was opened
+// with.
+type pool struct {
+	conn *db.DB
+	key  string
+}
+
+// connection returns the tenant's database, opening it the first time, and
+// again when its configuration changed, such as its tenancy_db_name.
 func (t *Tenancy) connection(ctx context.Context, tenant *Tenant) (*db.DB, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	if conn, ok := t.pools[tenant.ID]; ok {
-		return conn, nil
-	}
-
 	target, err := t.target(tenant)
 	if err != nil {
 		return nil, err
+	}
+	key := target.cfg.URL + "\x00" + target.cfg.WriteURL + "\x00" + strings.Join(target.cfg.Init, "\x00")
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	old, ok := t.pools[tenant.ID]
+	if ok && old.key == key {
+		return old.conn, nil
 	}
 	if len(t.cfg.Drivers) == 0 {
 		return nil, errors.New("tenancy: Config.Drivers lists no database drivers to open tenant databases with")
@@ -144,13 +203,47 @@ func (t *Tenancy) connection(ctx context.Context, tenant *Tenant) (*db.DB, error
 	if err != nil {
 		return nil, err
 	}
+	for _, p := range sqlPools(conn) {
+		p.SetMaxIdleConns(t.cfg.MaxIdleConnections)
+	}
 	if central := currentOf(ctx); central != nil && central.central != nil {
 		conn = conn.WithMorphs(central.central.Morphs()...)
 	}
-
-	t.pools[tenant.ID] = conn
+	if ok {
+		// Queries that started on the old database finish first.
+		_ = old.conn.Close()
+	}
+	t.pools[tenant.ID] = pool{conn: conn, key: key}
 
 	return conn, nil
+}
+
+// sqlPools returns the database's pools: its reader's and, when it has
+// one, its writer's.
+func sqlPools(conn *db.DB) []*sql.DB {
+	pools := []*sql.DB{conn.Pool()}
+	if writer := conn.Writer().Pool(); writer != pools[0] {
+		pools = append(pools, writer)
+	}
+
+	return pools
+}
+
+// release closes the unused connections of the tenant's pool, after work
+// that goes through many tenants, such as tenants:migrate, so they don't
+// hold the server's connections until they time out. Queries running on
+// the pool aren't affected.
+func (t *Tenancy) release(tenant *Tenant) {
+	t.mu.Lock()
+	p, ok := t.pools[tenant.ID]
+	t.mu.Unlock()
+	if !ok {
+		return
+	}
+	for _, sqlPool := range sqlPools(p.conn) {
+		sqlPool.SetMaxIdleConns(0)
+		sqlPool.SetMaxIdleConns(t.cfg.MaxIdleConnections)
+	}
 }
 
 // close closes the tenant database's pool, if it's open.
@@ -158,13 +251,13 @@ func (t *Tenancy) close(tenant *Tenant) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	conn, ok := t.pools[tenant.ID]
+	p, ok := t.pools[tenant.ID]
 	if !ok {
 		return nil
 	}
 	delete(t.pools, tenant.ID)
 
-	return conn.Close()
+	return p.conn.Close()
 }
 
 // ErrDatabaseExists is the error of creating a tenant database that exists.
@@ -277,7 +370,13 @@ func createDatabase(ctx context.Context, target target, drivers []db.Driver) err
 // dropDatabase drops a MySQL, MariaDB or PostgreSQL database.
 func dropDatabase(ctx context.Context, target target, drivers []db.Driver) error {
 	return onServer(ctx, target, drivers, false, func(ctx context.Context) error {
-		_, err := db.Exec(ctx, "drop database if exists "+quote(target.scheme, target.name))
+		statement := "drop database if exists " + quote(target.scheme, target.name)
+		if target.scheme != "mysql" && target.scheme != "mariadb" {
+			// Other processes, such as queue workers, may keep idle
+			// connections to it. PostgreSQL 13 and later close them.
+			statement += " with (force)"
+		}
+		_, err := db.Exec(ctx, statement)
 
 		return err
 	})
@@ -345,6 +444,8 @@ func MigrateFresh(ctx context.Context, tenant *Tenant) error {
 }
 
 func migrate(ctx context.Context, tenant *Tenant, fresh bool) error {
+	defer from(ctx).release(tenant)
+
 	return Run(ctx, tenant, func(ctx context.Context) error {
 		t := from(ctx)
 		migrator := db.Migrator{DB: db.From(ctx), Migrations: t.cfg.Migrations}
@@ -364,6 +465,8 @@ func migrate(ctx context.Context, tenant *Tenant, fresh bool) error {
 
 // Seed runs the tenant seeders on the tenant's database, in one transaction.
 func Seed(ctx context.Context, tenant *Tenant) error {
+	defer from(ctx).release(tenant)
+
 	return Run(ctx, tenant, func(ctx context.Context) error {
 		t := from(ctx)
 		err := db.Transaction(ctx, func(ctx context.Context) error {

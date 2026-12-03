@@ -83,7 +83,7 @@ func newAppWith(t testing.TB, vars map[string]string, configure ...func(cfg *ten
 
 	client := laraveltest.New(t, laravel.Options{
 		Drivers:  drivers,
-		Jobs:     []any{RecordPost{}},
+		Jobs:     []any{RecordPost{}, ShowPost{}},
 		Morphs:   []any{Post{}},
 		Packages: []laravel.Package{tenancy.New(configure...)},
 		Routes: laravel.Routes{
@@ -97,6 +97,14 @@ func newAppWith(t testing.TB, vars map[string]string, configure ...func(cfg *ten
 				route.Middleware(tenancy.ByDomain().Universal()).Get("/universal", whoami)
 				route.Middleware(tenancy.PreventCentralAccess{}, tenancy.ByDomain()).Get("/tenant-only", whoami)
 				route.Middleware(tenancy.CentralOnly{}).Get("/central-only", whoami)
+				route.Middleware(tenancy.ByRequestData().Universal()).Get("/data-universal", whoami)
+				route.Middleware(tenancy.ByPath().Universal()).Get("/path-universal", whoami)
+				route.Middleware(tenancy.ByPath().Universal()).Get("/path-universal/{tenant}", whoami)
+				route.Middleware(tenancy.ByRequestData()).Get("/notes/{note}", showNote)
+			},
+			Web: func(route *routing.Router, _ *config.Config) {
+				route.Middleware(tenancy.ByPath(), tenancy.ScopeSessions{}).Get("/scoped/{tenant}", whoami)
+				route.Middleware(tenancy.ScopeSessions{}).Get("/scoped", whoami)
 			},
 		},
 	}, laraveltest.Env(env), laraveltest.RefreshDatabase)
@@ -169,6 +177,16 @@ func whoami(r *web.Request) *web.Response {
 	cached, _, _ := cache.Get[string](r, "greeting")
 
 	return web.Text(fmt.Sprintf("%s|log=%s|cache=%s", id, logged, cached))
+}
+
+// showNote answers with the body of the request tenant's note.
+func showNote(r *web.Request) *web.Response {
+	note, err := tenancy.FromRoute[Note](r, "note")
+	if err != nil {
+		return web.Fail(err)
+	}
+
+	return web.Text(note.Body)
 }
 
 // titles returns the titles of the posts in the database ctx runs on.

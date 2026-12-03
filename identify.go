@@ -13,14 +13,20 @@ import (
 // Identify is a middleware that finds the request's tenant and initializes
 // tenancy for it. A request whose tenant it can't find gets a 404.
 type Identify struct {
-	by        string
-	find      func(r *web.Request) (*Tenant, error)
+	by   string
+	find func(r *web.Request) (*Tenant, error)
+	// named returns the tenant ID that the request names, for the
+	// middleware that read it from the request rather than its host.
+	named     func(r *web.Request) string
 	universal bool
 }
 
-// Universal returns a copy of the middleware that lets requests to the
-// central domains through in the central context, so one route serves
-// both the central application and the tenants.
+// Universal returns a copy of the middleware that lets central requests
+// through in the central context, so one route serves both the central
+// application and the tenants. For domain and subdomain identification, a
+// central request is one for a central domain. For path and request data
+// identification, which run on the central domains, it is one that names
+// no tenant.
 func (i Identify) Universal() Identify {
 	i.universal = true
 
@@ -28,7 +34,7 @@ func (i Identify) Universal() Identify {
 }
 
 func (i Identify) Handle(r *web.Request, next web.Next) *web.Response {
-	if i.universal && isCentral(r, hostname(r)) {
+	if i.universal && i.central(r) {
 		return next(r)
 	}
 
@@ -43,6 +49,16 @@ func (i Identify) Handle(r *web.Request, next web.Next) *web.Response {
 	}
 
 	return next(r.WithContext(ctx))
+}
+
+// central reports whether a universal route serves r in the central
+// context.
+func (i Identify) central(r *web.Request) bool {
+	if i.named != nil {
+		return i.named(r) == ""
+	}
+
+	return isCentral(r, hostname(r))
 }
 
 // ByDomain identifies the tenant by the request's whole host, such as
@@ -83,10 +99,15 @@ func ByDomainOrSubdomain() Identify {
 // ByPath identifies the tenant by its ID in the route's {tenant} parameter,
 // such as /acme/dashboard on a route registered as /{tenant}/dashboard.
 func ByPath() Identify {
-	return Identify{by: "path", find: func(r *web.Request) (*Tenant, error) {
-		id := r.PathValue("tenant")
+	return byID("path", func(r *web.Request) string { return r.PathValue("tenant") })
+}
+
+// byID identifies the tenant by the ID that named reads from the request.
+func byID(by string, named func(r *web.Request) string) Identify {
+	return Identify{by: by, named: named, find: func(r *web.Request) (*Tenant, error) {
+		id := named(r)
 		if id == "" {
-			return nil, &NotFoundError{By: "path"}
+			return nil, &NotFoundError{By: by}
 		}
 
 		return Find(r, id)
@@ -97,22 +118,50 @@ func ByPath() Identify {
 // tenant query parameter or the tenant cookie, in that order, which suits
 // APIs and single-page applications.
 func ByRequestData() Identify {
-	return Identify{by: "request data", find: func(r *web.Request) (*Tenant, error) {
-		id := r.Header.Get("X-Tenant")
-		if id == "" {
-			id = r.URL.Query().Get("tenant")
+	return byID("request data", func(r *web.Request) string {
+		if id := r.Header.Get("X-Tenant"); id != "" {
+			return id
 		}
-		if id == "" {
-			if cookie, err := r.Cookie("tenant"); err == nil {
-				id = cookie.Value
-			}
+		if id := r.URL.Query().Get("tenant"); id != "" {
+			return id
 		}
-		if id == "" {
-			return nil, &NotFoundError{By: "request data"}
+		if cookie, err := r.Cookie("tenant"); err == nil {
+			return cookie.Value
 		}
 
-		return Find(r, id)
-	}}
+		return ""
+	})
+}
+
+// sessionTenant is the session key that holds the tenant a session belongs
+// to, as in stancl/tenancy.
+const sessionTenant = "_tenant_id"
+
+// ScopeSessions is a middleware that keeps each session to one tenant. A
+// session that a tenant's request started answers 403 to another tenant's
+// requests, since its user ID would name another user in that tenant's
+// database. Put it after StartSession and the identification middleware.
+// Domain identification needs it only when tenants share a session cookie,
+// such as subdomains with a cookie for the parent domain, while path and
+// request data identification always do. Central requests are let through.
+type ScopeSessions struct{}
+
+func (ScopeSessions) Handle(r *web.Request, next web.Next) *web.Response {
+	tenant := Current(r)
+	if tenant == nil {
+		return next(r)
+	}
+
+	s := r.Session()
+	owner, ok := s.Value[string](sessionTenant)
+	switch {
+	case !ok:
+		s.Put(sessionTenant, tenant.ID)
+	case owner != tenant.ID:
+		return web.Abort(http.StatusForbidden)
+	}
+
+	return next(r)
 }
 
 // PreventCentralAccess is a middleware that answers 404 to requests for the
@@ -165,4 +214,7 @@ func subdomain(ctx context.Context, host string) (string, bool) {
 	return "", false
 }
 
-var _ web.Middleware = Identify{}
+var (
+	_ web.Middleware = Identify{}
+	_ web.Middleware = ScopeSessions{}
+)
