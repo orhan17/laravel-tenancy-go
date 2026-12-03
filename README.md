@@ -239,6 +239,10 @@ The package's own tests run on SQLite, and on PostgreSQL and MySQL when `TENANCY
 - Queued notifications that reload their notifiable model do it on the central database.
 - Domains are stored lowercase and validated; a subdomain is one label under a central domain.
 
+## Contributing
+
+Contributions are welcome, from bug reports to the features of the Laravel package that aren't ported yet. If you use the package and miss something, open an issue or send a pull request. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to run the checks.
+
 ## License
 
 MIT. See [LICENSE.md](LICENSE.md).
