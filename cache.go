@@ -22,7 +22,7 @@ type tenantStore struct {
 }
 
 func (s tenantStore) store(ctx context.Context) cache.Store {
-	return cache.Named(ctx, s.base).Store()
+	return cache.Use(s.base).Resolve(ctx).Store()
 }
 
 // key puts the prefix of ctx's tenant, if any, in front of key. Tenant IDs

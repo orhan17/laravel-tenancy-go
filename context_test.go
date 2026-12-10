@@ -152,14 +152,14 @@ func TestTenantLocksAreTheTenantsOwn(t *testing.T) {
 	acme := a.create(t, "acme")
 	beta := a.create(t, "beta")
 
-	lock := cache.Lock(a.as(t, acme), "report", time.Minute)
+	lock := cache.Lock("report", time.Minute)
 	if ok, err := lock.Acquire(a.as(t, acme)); err != nil || !ok {
 		t.Fatalf("acme's lock = %v, %v", ok, err)
 	}
-	if ok, err := cache.Lock(a.as(t, beta), "report", time.Minute).Acquire(a.as(t, beta)); err != nil || !ok {
+	if ok, err := cache.Lock("report", time.Minute).Acquire(a.as(t, beta)); err != nil || !ok {
 		t.Fatalf("beta couldn't take its own lock: %v, %v", ok, err)
 	}
-	if ok, _ := cache.Lock(a.as(t, acme), "report", time.Minute).Acquire(a.as(t, acme)); ok {
+	if ok, _ := cache.Lock("report", time.Minute).Acquire(a.as(t, acme)); ok {
 		t.Fatal("acme took its lock twice")
 	}
 	if owner := lock.Owner(); owner == "" {

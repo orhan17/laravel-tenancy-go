@@ -2,7 +2,7 @@ module github.com/orhan17/laravel-tenancy-go
 
 go 1.27
 
-require go.laravel.com v0.1.1
+require go.laravel.com v0.3.0
 
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect
